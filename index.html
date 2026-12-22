@@ -100,19 +100,41 @@ function setupMode(){
     const pcUrl = BASE + '#pc=' + code, txUrl = BASE + '#tx=' + code;
     const bat = [
       '@echo off',
+      'rem Kriza receiver - runs hidden, reopens the window if it is closed',
+      'if not "%~1"=="run" (',
+      '  powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath \'%~f0\' -ArgumentList \'run\' -WindowStyle Hidden"',
+      '  exit /b',
+      ')',
       'set "C=%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe"',
       'if not exist "%C%" set "C=%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe"',
       'if not exist "%C%" set "C=%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe"',
-      'start "" "%C%" --user-data-dir="%LocalAppData%\\KrizaProfile" --autoplay-policy=no-user-gesture-required --app="' + pcUrl + '"',
+      ':loop',
+      'powershell -NoProfile -Command "if (Get-CimInstance Win32_Process | Where-Object { $_.Name -eq \'chrome.exe\' -and $_.CommandLine -like \'*KrizaProfile*\' }) { exit 1 } else { exit 0 }"',
+      'if errorlevel 1 (',
+      '  ping -n 6 127.0.0.1 >nul',
+      '  goto loop',
+      ')',
+      '"%C%" --user-data-dir="%LocalAppData%\\KrizaProfile" --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --app="' + pcUrl + '"',
+      'ping -n 4 127.0.0.1 >nul',
+      'goto loop',
+      ''].join('\r\n');
+    const stopBat = [
+      '@echo off',
+      'rem Kriza - stop the receiver',
+      'powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like \'*kriza-start*run*\' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like \'*KrizaProfile*\' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+      'echo Kriza stopped.',
+      'pause',
       ''].join('\r\n');
     $('#res').innerHTML = `
     <div class="card"><h2>1. במחשב בעבודה</h2>
       <ol class="mut">
         <li>הורד את קובץ ההפעלה ושמור אותו בתיקיית ההפעלה האוטומטית: <b>Win+R</b> ← כתוב <code>shell:startup</code> ← Enter ← גרור את הקובץ לשם.</li>
-        <li>לחץ פעמיים על הקובץ. ייפתח חלון "כריזה", ואשר את הגישה למיקרופון.</li>
-        <li>מעכשיו הקולט יעלה לבד בכל הפעלה של המחשב.</li>
+        <li>לחץ פעמיים על הקובץ. ייפתח חלון "כריזה".</li>
+        <li>מעכשיו הקולט יעלה לבד בכל הפעלה של המחשב, ואם החלון ייסגר הוא ייפתח מחדש תוך כמה שניות. הקולט ממשיך לעבוד גם כשהמחשב נעול.</li>
+        <li>כדי לעצור את הקולט באמת, הפעל את קובץ העצירה.</li>
       </ol>
       <button class="btn" id="dl">הורד קובץ הפעלה למחשב</button>
+      <button class="btn sec" id="dl2" style="margin-top:8px">הורד קובץ עצירה</button>
       <a class="btn sec" href="${pcUrl}" target="_blank" style="margin-top:8px">או פתח קולט עכשיו</a>
     </div>
     <div class="card"><h2>2. בטלפון</h2>
@@ -123,7 +145,9 @@ function setupMode(){
       <p class="mut">⚠️ כל מי שיש לו את הקישור הזה יכול לכרוז. אל תפיץ אותו.</p>
     </div>`;
     try { new QRCode($('#qr'), {text: txUrl, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M}); } catch(e){ $('#qr').textContent = 'לא נטען קוד QR, השתמש בקישור'; }
-    $('#dl').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([bat], {type:'application/octet-stream'})); a.download = 'kriza-start.bat'; a.click(); };
+    const dl = (txt, name) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([txt], {type:'application/octet-stream'})); a.download = name; a.click(); };
+    $('#dl').onclick = () => dl(bat, 'kriza-start.bat');
+    $('#dl2').onclick = () => dl(stopBat, 'kriza-stop.bat');
     $('#cp').onclick = async () => { try { await navigator.clipboard.writeText(txUrl); $('#cp').textContent = 'הועתק ✓'; } catch(e){ prompt('העתק:', txUrl); } };
   }
 }
@@ -134,6 +158,7 @@ async function pcMode(code){
   app.innerHTML = `
   <h1>קולט כריזה <span class="pill" id="srv">מתחבר…</span></h1>
   <div class="banner" id="banner">📢 כריזה משודרת</div>
+  <div class="banner" id="lbanner" style="background:#1d4ed8">🎧 הטלפון מאזין עכשיו לחדר</div>
   <div class="card">
     <div class="row" id="r-srv"><span class="ic">•</span><span class="tx">חיבור לאינטרנט</span></div>
     <div class="row" id="r-mic"><span class="ic">•</span><span class="tx">מיקרופון לבדיקת רמקולים</span><span class="bar"><i id="b-mic"></i></span></div>
@@ -156,11 +181,13 @@ async function pcMode(code){
   try { au.play().catch(()=>{}); } catch(e){}
 
   // מיקרופון לבדיקה שהקול באמת יצא מהרמקולים (בלי ביטול הד, כדי שישמע את הרמקולים)
-  let mic = null, floor = null;
+  let mic = null, floor = null, sendTrack = null;
   async function initMic(){
     try {
       const ms = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}});
       mic = meter(ctx, ms); setRow('r-mic','ok','מיקרופון לבדיקת רמקולים: פעיל');
+      sendTrack = ms.getAudioTracks()[0].clone(); sendTrack.enabled = false; // ערוץ נפרד לשמיעה בטלפון
+
       ms.getAudioTracks()[0].onended = () => { mic = null; setRow('r-mic','bad','המיקרופון נותק'); setTimeout(initMic, 5000); };
     } catch(e){ mic = null; setRow('r-mic','warn','אין מיקרופון: אי אפשר לאמת רמקולים'); setTimeout(initMic, 30000); }
   }
@@ -215,13 +242,13 @@ async function pcMode(code){
     });
     peer.on('connection', conn => {
       if (!conn.metadata || conn.metadata.code !== code) { conn.close(); return; }
-      conn.on('open', () => safeSend(conn, {t:'hello', mic: !!mic}));
+      conn.on('open', () => safeSend(conn, {t:'hello', mic: !!mic, canListen: !!sendTrack}));
       conn.on('data', d => onData(conn, d));
-      conn.on('close', () => { if (session && session.conn === conn) finish(); });
+      conn.on('close', () => { if (session && session.conn === conn) finish(); if (listenConn === conn) setListen(null, false); });
     });
     peer.on('call', call => {
       if (!call.metadata || call.metadata.code !== code) { call.close(); return; }
-      call.answer();
+      if (sendTrack) call.answer(new MediaStream([sendTrack])); else call.answer();
       call.on('stream', s => {
         streams[call.peer] = {stream: s, meter: meter(ctx, s)};
         au.srcObject = s; au.muted = false; au.volume = 1;
@@ -233,10 +260,28 @@ async function pcMode(code){
   startPeer();
   setInterval(() => { if (!peer || peer.destroyed) startPeer(); else if (peer.disconnected) try { peer.reconnect(); } catch(e){} }, 15000);
 
+  // האזנה מהטלפון (חצי דופלקס: כבוי בזמן כריזה)
+  let listenConn = null, listenTimer = null, lastBeep = 0;
+  function setListen(conn, on){
+    clearTimeout(listenTimer);
+    const was = !!listenConn;
+    listenConn = on && sendTrack ? conn : null;
+    if (sendTrack) sendTrack.enabled = !!listenConn && !session;
+    $('#lbanner').style.display = listenConn ? 'block' : 'none';
+    if (listenConn) {
+      listenTimer = setTimeout(() => setListen(null, false), 180000); // לכל היותר 3 דקות בכל בקשה
+      if (!was && Date.now() - lastBeep > 5000) { lastBeep = Date.now(); beep(); addLog('🎧 הטלפון התחיל להאזין (' + now() + ')'); }
+    }
+    safeSend(conn, {t:'listening', on: !!listenConn, mic: !!sendTrack});
+  }
+  function beep(){ const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = 660; g.gain.value = 0.25; o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.15); }
+
   async function onData(conn, d){
     if (!d || !d.t) return;
+    if (d.t === 'listen') { setListen(conn, !!d.on); return; }
     if (d.t === 'start') {
       if (session) finish();
+      if (listenConn) setListen(conn, false);
       session = {conn, t0: now(), speak:0, heard:0, played:false, peakIn:0, chimeHeard:null, talking:false};
       $('#banner').style.display = 'block'; $('#ack').style.display = 'none';
       if (ctx.state !== 'running') try { await ctx.resume(); } catch(e){}
@@ -297,6 +342,8 @@ function txMode(code){
   <div class="card">
     <button class="talk" id="talk" disabled>לחץ לדבר</button>
     <div class="hint" id="hint">מחפש את המחשב…</div>
+    <button class="btn sec" id="listen" disabled style="width:100%;margin-top:6px">🎧 האזן לחדר</button>
+    <audio id="pa" autoplay playsinline></audio>
   </div>
   <div class="card" id="live">
     <div class="row" id="r-rx"><span class="ic">•</span><span class="tx">המחשב קיבל את הקול</span><span class="bar"><i id="b-rx"></i></span></div>
@@ -305,14 +352,42 @@ function txMode(code){
   </div>
   <div id="result"></div>`;
   const pcId = PREFIX + code;
-  const talkBtn = $('#talk'), hint = $('#hint'), st = $('#st');
+  const talkBtn = $('#talk'), hint = $('#hint'), st = $('#st'), lBtn = $('#listen'), pa = $('#pa');
   let peer = null, conn = null, call = null, stream = null, talking = false, connected = false, pcMic = null, lastPong = 0, connTimer = null;
+  let canListen = false, listening = false, listenUntil = 0;
 
   function setConnected(v, why){
     connected = v;
     if (v) { pill(st,'ok','המחשב מחובר'); if (!talking) { talkBtn.disabled = false; hint.textContent = 'מוכן'; } }
-    else { pill(st,'bad','המחשב לא זמין'); if (!talking) { talkBtn.disabled = true; hint.textContent = why || 'מחפש את המחשב…'; } }
+    else { pill(st,'bad','המחשב לא זמין'); if (!talking) { talkBtn.disabled = true; hint.textContent = why || 'מחפש את המחשב…'; } listening = false; }
+    updListen();
   }
+  function updListen(){
+    lBtn.disabled = !connected || talking || !canListen;
+    if (!canListen && connected) { lBtn.textContent = '🎧 אין מיקרופון במחשב'; return; }
+    if (listening) { const s = Math.max(0, Math.round((listenUntil - Date.now()) / 1000)); lBtn.textContent = '⏹ הפסק האזנה (' + Math.floor(s/60) + ':' + String(s%60).padStart(2,'0') + ')'; lBtn.className = 'btn'; }
+    else { lBtn.textContent = '🎧 האזן לחדר'; lBtn.className = 'btn sec'; }
+  }
+  async function ensureCall(){
+    if (!stream || stream.getAudioTracks().every(t => t.readyState === 'ended'))
+      stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+    if (!call || !call.open) {
+      stream.getAudioTracks().forEach(t => t.enabled = talking);
+      call = peer.call(pcId, stream, {metadata:{code}});
+      call.on('stream', rs => { pa.srcObject = rs; pa.play().catch(()=>{}); });
+      call.on('close', () => { call = null; }); call.on('error', () => {});
+    }
+  }
+  async function startListen(sec){
+    if (!connected || talking || !canListen) return;
+    try { await ensureCall(); } catch(e){ hint.textContent = 'אין הרשאה למיקרופון בטלפון'; return; }
+    pa.muted = false; pa.play().catch(()=>{});
+    listening = true; listenUntil = Date.now() + sec * 1000;
+    safeSend(conn, {t:'listen', on:true}); updListen();
+  }
+  function stopListen(){ if (listening) safeSend(conn, {t:'listen', on:false}); listening = false; updListen(); }
+  lBtn.onclick = () => listening ? stopListen() : startListen(170);
+  setInterval(() => { if (listening && Date.now() > listenUntil) stopListen(); else if (listening) updListen(); }, 1000);
   function startPeer(){
     if (peer && !peer.destroyed) try { peer.destroy(); } catch(e){}
     peer = new Peer(undefined, peerOpts());
@@ -345,7 +420,8 @@ function txMode(code){
 
   function onData(d){
     if (!d || !d.t) return;
-    if (d.t === 'hello' || d.t === 'pong') { lastPong = Date.now(); pcMic = d.mic; if (!connected) setConnected(true); }
+    if (d.t === 'hello' || d.t === 'pong') { lastPong = Date.now(); pcMic = d.mic; if (d.t === 'hello') canListen = !!d.canListen; if (!connected) setConnected(true); else updListen(); }
+    else if (d.t === 'listening') { if (!d.on && listening) { listening = false; updListen(); } }
     else if (d.t === 'go') {
       if (!talking) return;
       talkBtn.textContent = 'סיים'; talkBtn.disabled = false; hint.innerHTML = '<span class="big" style="color:var(--red)">🔴 דבר עכשיו</span>';
@@ -377,13 +453,12 @@ function txMode(code){
   }
   async function startTalk(){
     if (!connected) return;
-    try {
-      if (!stream || stream.getAudioTracks().every(t => t.readyState === 'ended'))
-        stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
-    } catch(e){ hint.textContent = 'אין הרשאה למיקרופון בטלפון'; return; }
+    if (listening) { listening = false; } // ה-PC מפסיק להאזין בתחילת כריזה
+    talking = true; updListen();
+    pa.play().catch(()=>{}); // מאפשר השמעה בטלפון אחר כך (נדרש לחיצה)
+    try { await ensureCall(); } catch(e){ talking = false; updListen(); hint.textContent = 'אין הרשאה למיקרופון בטלפון'; return; }
     stream.getAudioTracks().forEach(t => t.enabled = true);
-    if (!call || !call.open) { call = peer.call(pcId, stream, {metadata:{code}}); call.on('close', () => { call = null; }); call.on('error', () => {}); }
-    talking = true; $('#result').innerHTML = '';
+    $('#result').innerHTML = '';
     ['r-rx','r-pl','r-sp'].forEach(id => setRow(id, ''));
     setRow('r-rx','','המחשב קיבל את הקול'); setRow('r-pl','','הקול מתנגן במחשב'); setRow('r-sp','','המיקרופון במחשב שמע את הרמקולים');
     talkBtn.classList.add('on'); talkBtn.textContent = '...'; talkBtn.disabled = true; hint.textContent = 'מנגן צליל פתיחה במחשב…';
@@ -397,6 +472,8 @@ function txMode(code){
     if (lost) { hint.textContent = 'החיבור נותק באמצע'; return; }
     safeSend(conn, {t:'end'}); hint.textContent = 'ממתין לאישור מהמחשב…';
     talkBtn.disabled = !connected;
+    updListen();
+    setTimeout(() => startListen(120), 300); // אחרי כריזה: מאזין 2 דקות לתגובה
   }
   talkBtn.onclick = () => talking ? stopTalk() : startTalk();
   startPeer();
